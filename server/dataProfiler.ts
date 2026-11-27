@@ -84,7 +84,10 @@ export class DataProfiler {
 
       // Check metric / dimension candidacy
       const isMetricCandidate = ['integer', 'float', 'currency', 'percentage'].includes(type) && (uniqueCount > 1 || totalRows === 1);
-      const isTimeCandidate = type === 'date' || /date|month|year|quarter|time|period|day/i.test(key);
+      // A column is a time axis if it is a real date, or its name is built from a time word as a whole
+      // token (order_date, fiscal_year, period). Duration measures such as `lead_time_days` or
+      // `days_to_close` contain time words but are numeric measures, not time axes.
+      const isTimeCandidate = type === 'date' || /(^|[_\s-])(date|month|year|quarter|period|week|day|timestamp)($|[_\s-])|^time$/i.test(key);
       const isDimensionCandidate = (type === 'categorical' || type === 'text' || type === 'boolean') || (!isMetricCandidate && uniqueCount <= 60);
 
       // Numeric statistical profiling (min, max, mean, median, stdDev, quartiles, IQR, outliers)
@@ -240,7 +243,11 @@ export class DataProfiler {
       return 'boolean';
     }
 
-    if (/date|month|year|quarter|time|timestamp|created_at|updated_at/i.test(keyLower)) {
+    // Duration measures (lead_time_days, tenure_months, time_to_resolve) are numeric, not dates,
+    // even though their names contain time words.
+    const isDurationName = /(^|_)(lead_?time|duration|elapsed|tenure|turnaround)(_|$)|_(days|hours|minutes|seconds|weeks|months|years)$|^(days|hours|minutes)_|time_to_|_to_(close|resolve|ship|deliver)/i.test(keyLower);
+
+    if (!isDurationName && /date|month|year|quarter|time|timestamp|created_at|updated_at/i.test(keyLower)) {
       return 'date';
     }
 

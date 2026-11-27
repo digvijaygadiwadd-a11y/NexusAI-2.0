@@ -182,6 +182,18 @@ export class KpiEngine {
   /**
    * Detect empirical business problems from actual dataset observations
    */
+  /**
+   * Choose the dimension used to segment results (profit by region, budget by department, ...).
+   * Identifier columns (order_id, sku_id, ...) are never a meaningful segment: grouping by them
+   * yields one-row "segments". Prefer low-cardinality categories; fall back to other non-identifier
+   * dimensions; otherwise return undefined so no segment finding is claimed (NO DATA -> NO CLAIM).
+   */
+  private pickSegmentColumn(columns: ColumnMetadata[]): ColumnMetadata | undefined {
+    const idLike = (c: ColumnMetadata) => c.type === 'id' || /(^|_)id$|^id(_|$)|(^|_)(sku|uuid|guid)($|_)/i.test(c.name);
+    const dims = columns.filter(c => c.isDimensionCandidate && !c.isTimeCandidate && !c.isConstant && !idLike(c));
+    return dims.find(c => !c.isHighCardinality) ?? dims[0];
+  }
+
   public detectProblems(records: Record<string, any>[], columns: ColumnMetadata[], datasetId: string): BusinessProblem[] {
     if (!records || records.length === 0 || !columns || columns.length === 0) {
       return [];
@@ -190,7 +202,7 @@ export class KpiEngine {
     const problems: BusinessProblem[] = [];
     const metricCols = columns.filter(c => c.isMetricCandidate);
     const timeCol = columns.find(c => c.isTimeCandidate);
-    const catCol = columns.find(c => c.isDimensionCandidate && !c.isTimeCandidate);
+    const catCol = this.pickSegmentColumn(columns);
 
     // Rule 1: Churn / Incident / Attrition Spikes
     const churnCol = metricCols.find(c => /churn|churned|ticket|incident|defect|error|stockout/i.test(c.name));
@@ -323,6 +335,58 @@ export class KpiEngine {
         }
       } catch (e) {
         console.warn('Problem detection rule 3 error:', e);
+      }
+    }
+
+    // Rule 4: Inventory below reorder point (stockout risk)
+    const stockCol = metricCols.find(c => /current_stock|stock_level|on_hand|inventory_level/i.test(c.name));
+    const reorderCol = metricCols.find(c => /reorder|safety_stock/i.test(c.name));
+    // Label items by a readable name first (product_name), then by an identifier (sku_id).
+    const itemCol = columns.find(c => /product|item|name/i.test(c.name) && !c.isMetricCandidate && c.type !== 'id')
+      ?? columns.find(c => /sku|item|product/i.test(c.name) && !c.isMetricCandidate)
+      ?? columns.find(c => c.isDimensionCandidate && !c.isTimeCandidate);
+    if (stockCol && reorderCol && itemCol) {
+      try {
+        const atRisk = records
+          .map(r => ({
+            item: String(r[itemCol.name] ?? 'Unknown'),
+            stock: Number(r[stockCol.name]),
+            reorder: Number(r[reorderCol.name]),
+          }))
+          .filter(x => Number.isFinite(x.stock) && Number.isFinite(x.reorder) && x.reorder > 0 && x.stock < x.reorder)
+          .sort((a, b) => a.stock / a.reorder - b.stock / b.reorder);
+        if (atRisk.length > 0) {
+          const worst = atRisk[0];
+          const coverPct = Math.round((worst.stock / worst.reorder) * 100);
+          problems.push({
+            id: `prob-below-reorder-${stockCol.name}`,
+            datasetId,
+            title: `${atRisk.length} Item${atRisk.length > 1 ? 's' : ''} Below Reorder Point`,
+            severity: coverPct < 50 ? 'CRITICAL' : 'WARNING',
+            metric: stockCol.name,
+            impactScore: Math.min(92, 65 + atRisk.length * 5),
+            currentValue: `${worst.item}: ${worst.stock} on hand vs reorder point ${worst.reorder}`,
+            benchmarkValue: 'Stock at or above reorder point',
+            description: `${atRisk.length} of ${records.length} items are below their reorder point. Most exposed: "${worst.item}" holds ${coverPct}% of its reorder level.`,
+            evidence: [
+              {
+                id: `ev-reorder-${stockCol.name}`,
+                datasetId,
+                metricName: 'Items below reorder point',
+                dataPoint: `${atRisk.length} of ${records.length}`,
+                context: atRisk.slice(0, 3).map(x => x.item).join(', '),
+                sourceColumns: [stockCol.name, reorderCol.name, itemCol.name],
+                calculation: `COUNT(*) WHERE ${stockCol.name} < ${reorderCol.name}`
+              }
+            ],
+            suggestedAction: `Raise purchase orders for ${worst.item} and the other items below their reorder point.`,
+            recommendedAction: `Prioritise replenishment by distance below reorder point, starting with ${worst.item}.`,
+            potentialUpside: 'Avoids lost sales from stockouts on the most exposed items.',
+            sourceColumns: [stockCol.name, reorderCol.name, itemCol.name]
+          });
+        }
+      } catch (e) {
+        console.warn('Problem detection rule 4 error:', e);
       }
     }
 
