@@ -98,6 +98,48 @@ describe('NexusAI Enterprise Decision Intelligence Platform Suite', () => {
       const multiStatement = sqlSecurityService.validateSql('SELECT 1; DROP TABLE users;');
       assert.equal(multiStatement.valid, false);
     });
+
+    test('Enforces a table allow-list: application tables and system catalogs are not queryable', () => {
+      const blocked = [
+        'SELECT username, email FROM users',
+        'SELECT * FROM audit_logs',
+        'SELECT * FROM datasets',
+        'SELECT * FROM pg_catalog.pg_user',
+        'SELECT * FROM information_schema.tables',
+        'SELECT * FROM uploaded_data u JOIN users x ON true',
+        'SELECT * FROM uploaded_data WHERE id IN (SELECT id FROM users)',
+        'SELECT a FROM uploaded_data UNION SELECT username FROM users',
+        'SELECT * FROM "Users"',
+      ];
+      for (const q of blocked) {
+        assert.equal(sqlSecurityService.validateSql(q).valid, false, `should block: ${q}`);
+      }
+    });
+
+    test('Blocks SELECT INTO and dangerous server-side functions', () => {
+      const blocked = [
+        'SELECT * INTO leaked_copy FROM uploaded_data',
+        "SELECT pg_read_file('/etc/passwd')",
+        'SELECT pg_sleep(30)',
+        "SELECT current_setting('server_version')",
+        "SELECT lo_import('/etc/passwd')",
+      ];
+      for (const q of blocked) {
+        assert.equal(sqlSecurityService.validateSql(q).valid, false, `should block: ${q}`);
+      }
+    });
+
+    test('Still permits legitimate analytics on dataset tables, CTEs and subqueries', () => {
+      const allowed = [
+        'SELECT category, SUM(sales) AS s, COUNT(*) AS n FROM uploaded_data GROUP BY category ORDER BY s DESC',
+        'SELECT * FROM dataset_abc123 LIMIT 10',
+        'WITH a AS (SELECT region, SUM(sales) AS s FROM uploaded_data GROUP BY region), b AS (SELECT * FROM a) SELECT * FROM b',
+        'SELECT * FROM uploaded_data WHERE sales > (SELECT AVG(sales) FROM uploaded_data)',
+      ];
+      for (const q of allowed) {
+        assert.equal(sqlSecurityService.validateSql(q).valid, true, `should allow: ${q}`);
+      }
+    });
   });
 
   describe('4. What-If Scenario Sensitivity Modeling', () => {
@@ -148,6 +190,53 @@ describe('NexusAI Enterprise Decision Intelligence Platform Suite', () => {
       assert.equal(parsed.rowCount, 2);
       assert.equal(parsed.fileType, 'json');
       assert.ok(parsed.records[0].customer_name !== undefined);
+    });
+  });
+
+  describe('5b. Detection quality regressions (found by benchmarks/pipeline-benchmark.ts)', () => {
+    test('Duration columns such as lead_time_days are not treated as time axes', () => {
+      const records = [
+        { sku: 'A', order_date: '2025-01-05', lead_time_days: 14, stockouts: 1 },
+        { sku: 'B', order_date: '2025-02-05', lead_time_days: 35, stockouts: 4 },
+        { sku: 'C', order_date: '2025-03-05', lead_time_days: 28, stockouts: 2 },
+      ];
+      const profile: any = dataProfiler.profile(records, 'dur');
+      const lead = profile.columns.find((c: any) => c.name === 'lead_time_days');
+      const date = profile.columns.find((c: any) => c.name === 'order_date');
+      assert.equal(lead.isTimeCandidate, false);
+      assert.notEqual(lead.type, 'date');
+      assert.equal(date.isTimeCandidate, true);
+    });
+
+    test('Flags items below their reorder point, with evidence', () => {
+      const records = [
+        { sku_id: 'S1', product_name: 'Valve A', current_stock: 450, reorder_point: 200 },
+        { sku_id: 'S2', product_name: 'Actuator X', current_stock: 35, reorder_point: 100 },
+        { sku_id: 'S3', product_name: 'Motor 5kW', current_stock: 80, reorder_point: 75 },
+      ];
+      const profile: any = dataProfiler.profile(records, 'inv');
+      const problems = kpiEngine.detectProblems(records, profile.columns, 'inv');
+      const p: any = problems.find((x: any) => /Reorder/.test(x.title));
+      assert.ok(p, 'expected a below-reorder-point finding');
+      assert.match(p.title, /1 Item Below Reorder Point/);
+      assert.match(p.description, /Actuator X/);
+      assert.ok(p.evidence.length >= 1);
+    });
+
+    test('Segment findings group by a real category, never by an identifier column', () => {
+      const records = [
+        { order_id: 'ORD-1', region: 'North', profit: -50 },
+        { order_id: 'ORD-2', region: 'North', profit: -70 },
+        { order_id: 'ORD-3', region: 'South', profit: 120 },
+        { order_id: 'ORD-4', region: 'South', profit: 90 },
+        { order_id: 'ORD-5', region: 'East', profit: 60 },
+        { order_id: 'ORD-6', region: 'East', profit: 40 },
+      ];
+      const profile: any = dataProfiler.profile(records, 'seg');
+      const problems = kpiEngine.detectProblems(records, profile.columns, 'seg');
+      const titles = problems.map((p: any) => p.title).join(' | ');
+      assert.ok(/North/.test(titles), `expected the loss-making region to be flagged, got: ${titles}`);
+      assert.ok(!/ORD-/.test(titles), 'order IDs must never be reported as segments');
     });
   });
 
