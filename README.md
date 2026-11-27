@@ -1,5 +1,8 @@
 # NexusAI Enterprise AI Business Decision Intelligence Platform
 
+> **Interview-ready summary:** see [CASE_STUDY.md](CASE_STUDY.md) for the problem, root causes, decisions, measured results and limitations.
+
+
 A high-performance, genuinely data-grounded AI decision intelligence platform for enterprise executives, analysts, and operators. Built with React 19, TypeScript, Tailwind CSS, Express, PostgreSQL, and Google Gemini.
 
 ---
